@@ -1,0 +1,13 @@
+name: codex-smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/rustdesk-qos-connection
+
+jobs:
+  smoke:
+    runs-on: ubuntu-22.04
+    steps:
+      - run: echo "codex workflow is running"
