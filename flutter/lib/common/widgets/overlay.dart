@@ -609,6 +609,9 @@ class QualityMonitor extends StatelessWidget {
                       if (qualityMonitorModel.webrtcTransport != null)
                         _row("Transport",
                             qualityMonitorModel.webrtcTransport!),
+                      if (qualityMonitorModel.connectionTransport != null)
+                        _row("Connection",
+                            qualityMonitorModel.connectionTransport!),
                     ],
                   ),
                 )
