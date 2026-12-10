@@ -1007,6 +1007,11 @@ makeMobileActionsOverlayEntry(VoidCallback? onHide, {FFI? ffi}) {
       onHomePressed: session.inputModel.onMobileHome,
       onRecentPressed: session.inputModel.onMobileApps,
       onHidePressed: onHide,
+      onVolumeUpPressed: () =>
+          unawaited(session.inputModel.onMobileVolumeUp()),
+      onVolumeDownPressed: () =>
+          unawaited(session.inputModel.onMobileVolumeDown()),
+      onPowerPressed: () => unawaited(session.inputModel.onMobilePower()),
     );
   }
 

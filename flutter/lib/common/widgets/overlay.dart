@@ -176,6 +176,9 @@ class DraggableMobileActions extends StatelessWidget {
       this.onRecentPressed,
       this.onHomePressed,
       this.onHidePressed,
+      this.onVolumeUpPressed,
+      this.onVolumeDownPressed,
+      this.onPowerPressed,
       required this.position,
       required this.width,
       required this.height,
@@ -189,13 +192,19 @@ class DraggableMobileActions extends StatelessWidget {
   final VoidCallback? onHomePressed;
   final VoidCallback? onRecentPressed;
   final VoidCallback? onHidePressed;
+  final VoidCallback? onVolumeUpPressed;
+  final VoidCallback? onVolumeDownPressed;
+  final VoidCallback? onPowerPressed;
 
   @override
   Widget build(BuildContext context) {
+    final showAndroidMediaKeys = onVolumeUpPressed != null ||
+        onVolumeDownPressed != null ||
+        onPowerPressed != null;
     return Draggable(
         position: position,
         width: scale * width,
-        height: scale * height,
+        height: scale * (showAndroidMediaKeys ? height + 45 : height),
         builder: (_, onPanUpdate) {
           return GestureDetector(
               onPanUpdate: onPanUpdate,
@@ -207,39 +216,74 @@ class DraggableMobileActions extends StatelessWidget {
                         color: MyTheme.accent.withOpacity(0.4),
                         borderRadius:
                             BorderRadius.all(Radius.circular(15 * scale))),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        IconButton(
-                            color: Colors.white,
-                            onPressed: onBackPressed,
-                            splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.arrow_back),
-                            iconSize: 24 * scale),
-                        IconButton(
-                            color: Colors.white,
-                            onPressed: onHomePressed,
-                            splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.home),
-                            iconSize: 24 * scale),
-                        IconButton(
-                            color: Colors.white,
-                            onPressed: onRecentPressed,
-                            splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.more_horiz),
-                            iconSize: 24 * scale),
-                        const VerticalDivider(
-                          width: 0,
-                          thickness: 2,
-                          indent: 10,
-                          endIndent: 10,
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceAround,
+                          children: [
+                            IconButton(
+                                color: Colors.white,
+                                onPressed: onBackPressed,
+                                splashRadius: kDesktopIconButtonSplashRadius,
+                                icon: const Icon(Icons.arrow_back),
+                                iconSize: 24 * scale),
+                            IconButton(
+                                color: Colors.white,
+                                onPressed: onHomePressed,
+                                splashRadius: kDesktopIconButtonSplashRadius,
+                                icon: const Icon(Icons.home),
+                                iconSize: 24 * scale),
+                            IconButton(
+                                color: Colors.white,
+                                onPressed: onRecentPressed,
+                                splashRadius: kDesktopIconButtonSplashRadius,
+                                icon: const Icon(Icons.more_horiz),
+                                iconSize: 24 * scale),
+                            const VerticalDivider(
+                              width: 0,
+                              thickness: 2,
+                              indent: 10,
+                              endIndent: 10,
+                            ),
+                            IconButton(
+                                color: Colors.white,
+                                onPressed: onHidePressed,
+                                splashRadius: kDesktopIconButtonSplashRadius,
+                                icon: const Icon(Icons.keyboard_arrow_down),
+                                iconSize: 24 * scale),
+                          ],
                         ),
-                        IconButton(
-                            color: Colors.white,
-                            onPressed: onHidePressed,
-                            splashRadius: kDesktopIconButtonSplashRadius,
-                            icon: const Icon(Icons.keyboard_arrow_down),
-                            iconSize: 24 * scale),
+                        if (showAndroidMediaKeys)
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceAround,
+                            children: [
+                              if (onVolumeDownPressed != null)
+                                IconButton(
+                                    color: Colors.white,
+                                    onPressed: onVolumeDownPressed,
+                                    splashRadius:
+                                        kDesktopIconButtonSplashRadius,
+                                    icon: const Icon(Icons.volume_down),
+                                    iconSize: 24 * scale),
+                              if (onVolumeUpPressed != null)
+                                IconButton(
+                                    color: Colors.white,
+                                    onPressed: onVolumeUpPressed,
+                                    splashRadius:
+                                        kDesktopIconButtonSplashRadius,
+                                    icon: const Icon(Icons.volume_up),
+                                    iconSize: 24 * scale),
+                              if (onPowerPressed != null)
+                                IconButton(
+                                    color: Colors.white,
+                                    onPressed: onPowerPressed,
+                                    splashRadius:
+                                        kDesktopIconButtonSplashRadius,
+                                    icon: const Icon(Icons.power_settings_new),
+                                    iconSize: 24 * scale),
+                            ],
+                          ),
                       ],
                     ),
                   )));
@@ -609,6 +653,9 @@ class QualityMonitor extends StatelessWidget {
                       if (qualityMonitorModel.webrtcTransport != null)
                         _row("Transport",
                             qualityMonitorModel.webrtcTransport!),
+                      if (qualityMonitorModel.connectionTransport != null)
+                        _row("Connection",
+                            qualityMonitorModel.connectionTransport!),
                     ],
                   ),
                 )

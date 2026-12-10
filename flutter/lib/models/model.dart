@@ -3933,6 +3933,13 @@ class QualityMonitorModel with ChangeNotifier {
     return ffiModel.direct == false ? '$streamType (TURN)' : streamType;
   }
 
+  String? get connectionTransport {
+    if (isWeb) return null;
+    final ffiModel = parent.target?.ffiModel;
+    final direct = ffiModel?.direct;
+    return direct == null ? null : (direct ? 'Direct' : 'Relay');
+  }
+
   checkShowQualityMonitor(SessionID sessionId) async {
     final show = await bind.sessionGetToggleOption(
             sessionId: sessionId, arg: 'show-quality-monitor') ==
