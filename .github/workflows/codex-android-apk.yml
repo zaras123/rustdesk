@@ -1,0 +1,16 @@
+name: codex-android-apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/rustdesk-qos-connection
+
+jobs:
+  build:
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: codex-apk
+      publish-update-metadata: false
