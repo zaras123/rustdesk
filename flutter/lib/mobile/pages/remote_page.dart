@@ -585,7 +585,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   bool _handleLocalKeyEvent(KeyEvent event) => handleMobileLocalKeyEvent(event,
-      remoteFocused: _physicalFocusNode.hasPrimaryFocus, inputModel: inputModel);
+      remoteFocused: _physicalFocusNode.hasPrimaryFocus,
+      inputModel: inputModel);
 
   Widget getRawPointerAndKeyBody(Widget child) {
     final ffiModel = Provider.of<FfiModel>(context);
@@ -600,6 +601,140 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               inputModel: inputModel,
               child: child)
           : child,
+    );
+  }
+
+  void _openConnectedSession(
+      {required bool isFileTransfer,
+      bool isTerminal = false,
+      bool isViewCamera = false}) {
+    if (gFFI.ffiModel.viewOnly) return;
+    final loginMethod = bind.sessionGetCommonSync(
+            sessionId: sessionId, key: 'login_method', param: '') ??
+        '';
+    connect(
+      context,
+      widget.id,
+      loginMethod: loginMethod,
+      isFileTransfer: isFileTransfer,
+      isTerminal: isTerminal,
+      isViewCamera: isViewCamera,
+      connToken: bind.sessionGetConnToken(sessionId: sessionId),
+      password: widget.password,
+      isSharedPassword: widget.isSharedPassword,
+      forceRelay: widget.forceRelay == true,
+    );
+  }
+
+  void _toggleQualityMonitor() {
+    final option = 'show-quality-monitor';
+    bind.sessionToggleOption(sessionId: sessionId, value: option);
+    gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+  }
+
+  bool get _canTransferFile {
+    final ffi = gFFI.ffiModel;
+    return !ffi.viewOnly && ffi.keyboard && ffi.permissions['file'] != false;
+  }
+
+  bool get _canOpenTerminal {
+    final ffi = gFFI.ffiModel;
+    return !ffi.viewOnly &&
+        ffi.keyboard &&
+        gFFI.ffiModel.pi.platform != kPeerPlatformAndroid &&
+        !isTerminalMenuHidden();
+  }
+
+  bool get _canViewCamera {
+    final ffi = gFFI.ffiModel;
+    return !ffi.viewOnly &&
+        ffi.keyboard &&
+        bind.mainGetBuildinOption(key: kOptionHideToolbarViewCamera) != 'Y' &&
+        !isViewCameraMenuHidden();
+  }
+
+  Widget _featureButton(
+      {required IconData icon,
+      required VoidCallback? onPressed,
+      required String tooltip}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Material(
+        color: MyTheme.accent,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: IconButton(
+          tooltip: tooltip,
+          color: Colors.white,
+          splashRadius: 22,
+          iconSize: 22,
+          onPressed: onPressed,
+          icon: Icon(icon),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildConnectedFeatureBar() {
+    if (!gFFI.ffiModel.pi.isSet.isTrue) {
+      return const Offstage();
+    }
+
+    final showFile = _canTransferFile;
+    final showTerminal = _canOpenTerminal;
+    final showCamera = _canViewCamera;
+    final showRecording =
+        bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&
+            (gFFI.recordingModel.start ||
+                gFFI.ffiModel.permissions['recording'] != false);
+    const showStats = true;
+
+    if (!showFile && !showTerminal && !showCamera && !showRecording) {
+      return const Offstage();
+    }
+
+    return Positioned(
+      left: 6,
+      top: 6,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (showFile)
+            _featureButton(
+              icon: Icons.folder_shared,
+              tooltip: translate('Transfer file'),
+              onPressed: () => _openConnectedSession(isFileTransfer: true),
+            ),
+          if (showTerminal)
+            _featureButton(
+              icon: Icons.terminal,
+              tooltip: translate('Terminal'),
+              onPressed: () => _openConnectedSession(
+                  isFileTransfer: false, isTerminal: true),
+            ),
+          if (showCamera)
+            _featureButton(
+              icon: Icons.videocam,
+              tooltip: translate('View camera'),
+              onPressed: () => _openConnectedSession(
+                  isFileTransfer: false, isViewCamera: true),
+            ),
+          if (showRecording)
+            _featureButton(
+              icon: gFFI.recordingModel.start
+                  ? Icons.stop_circle
+                  : Icons.videocam,
+              tooltip: translate('Recording'),
+              onPressed: () => gFFI.recordingModel.toggle(),
+            ),
+          if (showStats)
+            _featureButton(
+              icon: Icons.speed,
+              tooltip: translate('Show quality monitor'),
+              onPressed: _toggleQualityMonitor,
+            ),
+        ],
+      ),
     );
   }
 
@@ -719,6 +854,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // stack. The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
   Widget withKeyHelpTools(Widget body) => Stack(children: [
         Positioned.fill(child: body),
+        Obx(() {
+          return _buildConnectedFeatureBar();
+        }),
         Obx(() {
           final chatKeyboardRequested =
               gFFI.chatModel.softKeyboardRequested.value;
