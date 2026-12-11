@@ -16,7 +16,7 @@ env:
 
 jobs:
   build-rustdesk-android-arm64:
-    name: build rustdesk android apk aarch64
+    name: build UU native RustDesk SDK aarch64
     runs-on: ubuntu-24.04
     steps:
       - name: Free Disk Space (Ubuntu)
@@ -141,29 +141,32 @@ jobs:
         run: |
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
-          ./flutter/ndk_arm64.sh
+          cargo ndk --platform 26 --target aarch64-linux-android build --locked --release --features flutter,hwcodec,uuyc-native
 
-      - name: Build rustdesk APK
+
+      - name: Package native controller SDK
         shell: bash
-        env:
-          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
-          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
-          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
-          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
-          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
-          cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
-          pushd flutter
-          flutter build apk --release --target-platform android-arm64 --split-per-abi
-          popd
-          mkdir -p codex-apk
-          cp ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ./codex-apk/rustdesk-${{ env.VERSION }}-aarch64-debugsigned.apk
+          mkdir -p uuyc-sdk/jni/arm64-v8a
+          cp target/aarch64-linux-android/release/liblibrustdesk.so uuyc-sdk/jni/arm64-v8a/librustdesk.so
+          cp ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so uuyc-sdk/jni/arm64-v8a/
+          NDK=${{ steps.setup-ndk.outputs.ndk-path }}
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-z,defs uuyc-native/native/surface_bridge.c uuyc-native/native/rgba_copy.c -landroid -o uuyc-sdk/jni/arm64-v8a/libuuycrd_surface.so
+          llvm-nm -D --defined-only uuyc-sdk/jni/arm64-v8a/librustdesk.so | grep Java_ffi_FFI_uu
+          cp -r uuyc-native/android uuyc-sdk/
+          cp uuyc-native/README.md uuyc-sdk/
+          mkdir -p uuyc-sdk/java-classes
+          "$JAVA_HOME/bin/javac" --release 8 -encoding UTF-8 -cp "$ANDROID_HOME/platforms/android-35/android.jar" -d uuyc-sdk/java-classes $(find uuyc-native/android/src/main/java -name '*.java')
+          "$JAVA_HOME/bin/jar" cf uuyc-sdk/classes.jar -C uuyc-sdk/java-classes .
+          printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.uuycrd.nativecore"><uses-sdk android:minSdkVersion="26"/></manifest>' > uuyc-sdk/AndroidManifest.xml
+          cp uuyc-native/android/consumer-rules.pro uuyc-sdk/
+          (cd uuyc-sdk && zip -q -r uuyc-native-core.aar AndroidManifest.xml classes.jar consumer-rules.pro jni)
+          cargo metadata --format-version 1 | python3 -c 'import sys,json,pathlib,shutil; p=next(p for p in json.load(sys.stdin)["packages"] if p["name"]=="rustls-platform-verifier-android"); shutil.copytree(pathlib.Path(p["manifest_path"]).parent/"maven","uuyc-sdk/maven")'
+          (cd uuyc-sdk && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
 
-      - name: Upload APK
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Upload native SDK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-${{ env.VERSION }}-aarch64-debugsigned-apk
-          path: ./codex-apk/rustdesk-${{ env.VERSION }}-aarch64-debugsigned.apk
+          name: uuyc-rustdesk-native-core-arm64
+          path: uuyc-sdk/
           if-no-files-found: error
