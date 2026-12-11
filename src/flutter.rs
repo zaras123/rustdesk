@@ -50,6 +50,12 @@ const CORE_MAIN_EXIT_FAILURE: i32 = 1;
 
 pub type FlutterSession = Arc<Session<FlutterHandler>>;
 
+#[cfg(all(target_os = "android", feature = "uuyc-native"))]
+#[path = "flutter_uuyc.rs"]
+mod uuyc;
+#[cfg(all(target_os = "android", feature = "uuyc-native"))]
+pub(crate) use uuyc::{session_start_native, session_copy_native_frame};
+
 lazy_static::lazy_static! {
     pub(crate) static ref CUR_SESSION_ID: RwLock<SessionID> = Default::default(); // For desktop only
     static ref GLOBAL_EVENT_STREAM: RwLock<HashMap<String, StreamSink<String>>> = Default::default(); // rust to dart event channel
@@ -237,6 +243,8 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 #[derive(Default)]
 struct SessionHandler {
     event_stream: Option<StreamSink<EventToUI>>,
+    #[cfg(all(target_os = "android", feature = "uuyc-native"))]
+    native_stream: Option<crate::uuyc_native::NativeEvents>,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -617,6 +625,10 @@ impl FlutterHandler {
                 if let Some(stream) = &session.event_stream {
                     stream.add(EventToUI::Event(out.clone()));
                 }
+                #[cfg(all(target_os = "android", feature = "uuyc-native"))]
+                if let Some(stream) = &session.native_stream {
+                    stream.event(&out);
+                }
             }
         }
     }
@@ -626,6 +638,8 @@ impl FlutterHandler {
         // No need to remove the display handler, because it will be removed when the connection is closed.
         if let Some(session) = self.session_handlers.write().unwrap().get_mut(&session_id) {
             try_send_close_event(&session.event_stream);
+            #[cfg(all(target_os = "android", feature = "uuyc-native"))]
+            if let Some(stream) = &session.native_stream { stream.event("close"); }
         }
     }
 
@@ -684,6 +698,10 @@ impl InvokeUiSession for FlutterHandler {
                     height: cd.height,
                     colors: colors.clone(),
                 });
+            }
+            #[cfg(all(target_os = "android", feature = "uuyc-native"))]
+            if let Some(stream) = &session.native_stream {
+                stream.send(json!({"kind":"cursor","id":cd.id.to_string(),"hotx":cd.hotx,"hoty":cd.hoty,"width":cd.width,"height":cd.height,"colors":colors}));
             }
         }
     }
@@ -1208,6 +1226,8 @@ impl InvokeUiSession for FlutterHandler {
 impl FlutterHandler {
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        #[cfg(all(target_os = "android", feature = "uuyc-native"))]
+        let native_frame = (rgba.w, rgba.h, rgba.raw.len());
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
@@ -1243,6 +1263,10 @@ impl FlutterHandler {
             if let Some(stream) = &h.event_stream {
                 stream.add(EventToUI::Rgba(display));
                 is_sent = true;
+            }
+            #[cfg(all(target_os = "android", feature = "uuyc-native"))]
+            if let Some(stream) = &h.native_stream {
+                is_sent |= stream.frame(display, native_frame.0, native_frame.1, native_frame.2);
             }
         }
         // We need `is_sent` here. Because we use texture render for multi-displays session.

@@ -1,0 +1,2 @@
+-keep class ffi.FFI { *; }
+-keep class local.uuycrd.UuSurfaceBinding { *; }

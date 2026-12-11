@@ -1,0 +1,334 @@
+//! Android-native controller entry points. No Dart isolate or Flutter UI is required.
+use crate::{flutter, flutter_ffi as ffi};
+use hbb_common::{anyhow::anyhow, bail, config, ResultType};
+use jni::{
+    objects::{JClass, JString},
+    sys::{jbyteArray, jstring},
+    JNIEnv,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+
+#[derive(Clone)]
+pub(crate) struct NativeEvents {
+    sender: SyncSender<Value>,
+    overflow: Arc<AtomicBool>,
+}
+impl NativeEvents {
+    pub(crate) fn send(&self, value: Value) -> bool {
+        match self.sender.try_send(value) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.overflow.store(true, Ordering::Release);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+    pub(crate) fn event(&self, event: &str) {
+        self.send(json!({"kind":"event", "event":serde_json::from_str::<Value>(event).unwrap_or_else(|_|json!(event))}));
+    }
+    pub(crate) fn frame(&self, display: usize, w: usize, h: usize, bytes: usize) -> bool {
+        self.send(json!({"kind":"frame","display":display,"width":w,"height":h,"bytes":bytes,"format":"BGRA"}))
+    }
+}
+
+struct Entry {
+    receiver: Mutex<Receiver<Value>>,
+    overflow: Arc<AtomicBool>,
+    access: Mutex<bool>, // true after close; serializes commands and frame access with close
+    peer: String,
+}
+static ENTRIES: OnceLock<Mutex<HashMap<ffi::SessionID, Arc<Entry>>>> = OnceLock::new();
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+fn entries() -> &'static Mutex<HashMap<ffi::SessionID, Arc<Entry>>> {
+    ENTRIES.get_or_init(Default::default)
+}
+fn text(env: &mut JNIEnv, value: &JString) -> ResultType<String> {
+    Ok(env.get_string(value)?.into())
+}
+fn id(env: &mut JNIEnv, value: &JString) -> ResultType<ffi::SessionID> {
+    Ok(text(env, value)?.parse()?)
+}
+fn lookup(sid: &ffi::SessionID) -> ResultType<Arc<Entry>> {
+    entries()
+        .lock()
+        .map_err(|_| anyhow!("native registry unavailable"))?
+        .get(sid)
+        .cloned()
+        .ok_or_else(|| anyhow!("native session is closed"))
+}
+fn output(env: &mut JNIEnv, result: ResultType<Value>) -> jstring {
+    match result {
+        Ok(value) => match env.new_string(value.to_string()) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuInitialize(
+    mut env: JNIEnv,
+    _: JClass,
+    app: JString,
+    home: JString,
+    options: JString,
+) -> jstring {
+    let result = (|| {
+        let app = text(&mut env, &app)?;
+        let home = text(&mut env, &home)?;
+        let values: HashMap<String, String> = serde_json::from_str(&text(&mut env, &options)?)?;
+        let registry = entries()
+            .lock()
+            .map_err(|_| anyhow!("native registry unavailable"))?;
+        if INITIALIZED.load(Ordering::Acquire) {
+            bail!("native engine already initialized");
+        }
+        if !registry.is_empty() {
+            bail!("cannot change server during a session");
+        }
+        if app.is_empty() || home.is_empty() {
+            bail!("private app directories are required");
+        }
+        for key in values.keys() {
+            if !["custom-rendezvous-server", "relay-server", "key"].contains(&key.as_str()) {
+                bail!("unsupported server setting");
+            }
+        }
+        std::fs::create_dir_all(&app)?;
+        std::fs::create_dir_all(&home)?;
+        *config::APP_DIR
+            .write()
+            .map_err(|_| anyhow!("app directory lock unavailable"))? = app;
+        *config::APP_HOME_DIR
+            .write()
+            .map_err(|_| anyhow!("home directory lock unavailable"))? = home;
+        crate::common::init_sodium();
+        for (key, value) in values {
+            config::Config::set_option(key, value);
+        }
+        // Native controller does not start an inbound remote-control server.
+        INITIALIZED.store(true, Ordering::Release);
+        Ok(json!({"ok":true}))
+    })();
+    output(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuOpen(
+    mut env: JNIEnv,
+    _: JClass,
+    peer: JString,
+    password: JString,
+    force_relay: jni::sys::jboolean,
+) -> jstring {
+    let result = (|| {
+        if !INITIALIZED.load(Ordering::Acquire) {
+            bail!("initialize the native engine first");
+        }
+        let peer = text(&mut env, &peer)?;
+        if peer.is_empty() || peer.len() > 1024 {
+            bail!("invalid peer address");
+        }
+        let password = text(&mut env, &password)?;
+        let mut registry = entries()
+            .lock()
+            .map_err(|_| anyhow!("native registry unavailable"))?;
+        if registry.values().any(|e| e.peer == peer) {
+            bail!("peer already has a native session");
+        }
+        let sid = ffi::SessionID::new_v4();
+        let (sender, receiver) = mpsc::sync_channel(512);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let event_sender = NativeEvents {
+            sender,
+            overflow: overflow.clone(),
+        };
+        flutter::session_add(
+            &sid,
+            &peer,
+            false,
+            false,
+            false,
+            false,
+            false,
+            "",
+            force_relay != 0,
+            password,
+            false,
+            None,
+            "",
+        )?;
+        let entry = Arc::new(Entry {
+            receiver: Mutex::new(receiver),
+            overflow,
+            access: Mutex::new(false),
+            peer: peer.clone(),
+        });
+        registry.insert(sid, entry);
+        if flutter::session_start_native(&sid, event_sender).is_err() {
+            registry.remove(&sid);
+            ffi::session_close(sid);
+            bail!("cannot start native session");
+        }
+        Ok(json!({"session":sid.to_string()}))
+    })();
+    output(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuPoll(
+    mut env: JNIEnv,
+    _: JClass,
+    session: JString,
+    timeout: jni::sys::jint,
+) -> jstring {
+    let result = (|| {
+        let sid = id(&mut env, &session)?;
+        let e = lookup(&sid)?;
+        if e.overflow.load(Ordering::Acquire) {
+            bail!("native event queue overflow; close this session");
+        }
+        let receiver = e
+            .receiver
+            .lock()
+            .map_err(|_| anyhow!("native receiver unavailable"))?;
+        match receiver.recv_timeout(Duration::from_millis(timeout.clamp(0, 1000) as u64)) {
+            Ok(v) => Ok(v),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(Value::Null),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(json!({"kind":"closed"})),
+        }
+    })();
+    output(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuCall(
+    mut env: JNIEnv,
+    _: JClass,
+    session: JString,
+    request: JString,
+) -> jstring {
+    let result = (|| {
+        let sid = id(&mut env, &session)?;
+        let request: Value = serde_json::from_str(&text(&mut env, &request)?)?;
+        let e = lookup(&sid)?;
+        let mut closed = e
+            .access
+            .lock()
+            .map_err(|_| anyhow!("native session unavailable"))?;
+        if *closed {
+            bail!("native session is closed");
+        }
+        let session = flutter::sessions::get_session_by_session_id(&sid)
+            .ok_or_else(|| anyhow!("core session is closed"))?;
+        let command = request["command"]
+            .as_str()
+            .ok_or_else(|| anyhow!("command is required"))?;
+        if ["mouse", "key", "text"].contains(&command) {
+            if !*session
+                .server_keyboard_enabled
+                .read()
+                .map_err(|_| anyhow!("permission state unavailable"))?
+                || session.get_toggle_option("view-only".into())
+            {
+                bail!("remote input is not permitted");
+            }
+        }
+        match command {
+            "login" => ffi::session_login(
+                sid,
+                String::new(),
+                String::new(),
+                required_string(&request, "password")?,
+                false,
+            ),
+            "mouse" => {
+                let mouse: HashMap<String, String> =
+                    serde_json::from_value(request["mouse"].clone())?;
+                ffi::session_send_mouse(sid, serde_json::to_string(&mouse)?);
+            }
+            "text" => ffi::session_input_string(sid, required_string(&request, "text")?),
+            "key" => ffi::session_input_key(
+                sid,
+                required_string(&request, "key")?,
+                flag(&request, "down"),
+                flag(&request, "press"),
+                flag(&request, "alt"),
+                flag(&request, "ctrl"),
+                flag(&request, "shift"),
+                flag(&request, "commandKey"),
+            ),
+            "refresh" => {
+                ffi::session_refresh(sid, request["display"].as_u64().unwrap_or(0) as usize)
+            }
+            "close" => {
+                *closed = true;
+                ffi::session_close(sid);
+                entries()
+                    .lock()
+                    .map_err(|_| anyhow!("native registry unavailable"))?
+                    .remove(&sid);
+            }
+            _ => bail!("unsupported native command"),
+        }
+        Ok(json!({"ok":true}))
+    })();
+    output(&mut env, result)
+}
+fn required_string(v: &Value, key: &str) -> ResultType<String> {
+    v[key]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("required string is missing"))
+}
+fn flag(v: &Value, key: &str) -> bool {
+    v[key].as_bool().unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuReadFrame(
+    mut env: JNIEnv,
+    _: JClass,
+    session: JString,
+    display: jni::sys::jint,
+) -> jbyteArray {
+    let result = (|| -> ResultType<Vec<u8>> {
+        if display < 0 {
+            bail!("invalid display");
+        }
+        let sid = id(&mut env, &session)?;
+        let e = lookup(&sid)?;
+        let closed = e
+            .access
+            .lock()
+            .map_err(|_| anyhow!("native session unavailable"))?;
+        if *closed {
+            bail!("native session is closed");
+        }
+        flutter::session_copy_native_frame(&sid, display as usize)
+    })();
+    match result {
+        Ok(bytes) => env
+            .byte_array_from_slice(&bytes)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
