@@ -34,6 +34,7 @@ object FFI {
     // Available only in builds with the uuyc-native Cargo feature.
     external fun uuInitialize(appDir: String, homeDir: String, serverOptions: String): String
     external fun uuOpen(peer: String, password: String, forceRelay: Boolean): String
+    external fun uuPeers(request: String): String
     external fun uuPoll(session: String, timeoutMs: Int): String
     external fun uuCall(session: String, request: String): String
     external fun uuReadFrame(session: String, display: Int): ByteArray

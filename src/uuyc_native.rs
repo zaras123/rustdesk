@@ -332,3 +332,49 @@ pub extern "system" fn Java_ffi_FFI_uuReadFrame(
         }
     }
 }
+
+// Blocking Android API: call only from the device-list worker, never the UI thread.
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuPeers(
+    mut env: JNIEnv,
+    _: JClass,
+    request: JString,
+) -> jstring {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let result = (|| -> ResultType<Value> {
+        if !INITIALIZED.load(Ordering::Acquire) {
+            bail!("initialize the native engine first");
+        }
+        let _guard = LOCK.lock().map_err(|_| anyhow!("peer worker unavailable"))?;
+        let req: Value = serde_json::from_str(&text(&mut env, &request)?)?;
+        match req["action"].as_str() {
+            Some("discover") | Some("cache") | Some("clear") => {
+                if req["action"] == "clear" {
+                    config::LanPeers::store(&[]);
+                }
+                let mut failed = false;
+                if req["action"] == "discover" {
+                    failed = crate::lan::discover().is_err();
+                }
+                let peers = crate::ui_interface::get_lan_peers();
+                let live: Vec<String> = config::LanPeers::load().peers.into_iter()
+                    .filter(|p| !failed && p.online).map(|p| p.id).collect();
+                Ok(json!({"peers":peers,"live":live,"failed":failed}))
+            }
+            Some("online") => {
+                let ids: Vec<String> = serde_json::from_value(req["ids"].clone())?;
+                if ids.len() > 256 || ids.iter().any(|id| !crate::common::is_valid_untrusted_peer_id(id)) {
+                    bail!("invalid peer list");
+                }
+                let mut states = Value::Null;
+                let rt = hbb_common::tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                rt.block_on(crate::client::peer_online::query_online_states(ids, |on, off| {
+                    states = json!({"online":on, "offline":off});
+                }));
+                Ok(states)
+            }
+            _ => bail!("unsupported peer action"),
+        }
+    })();
+    output(&mut env, result)
+}
