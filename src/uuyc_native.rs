@@ -46,6 +46,7 @@ struct Entry {
     overflow: Arc<AtomicBool>,
     access: Mutex<bool>, // true after close; serializes commands and frame access with close
     peer: String,
+    files: bool,
 }
 static ENTRIES: OnceLock<Mutex<HashMap<ffi::SessionID, Arc<Entry>>>> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -129,11 +130,32 @@ pub extern "system" fn Java_ffi_FFI_uuInitialize(
 
 #[no_mangle]
 pub extern "system" fn Java_ffi_FFI_uuOpen(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _: JClass,
     peer: JString,
     password: JString,
     force_relay: jni::sys::jboolean,
+) -> jstring {
+    open_native(env, peer, password, force_relay, false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_uuOpenFiles(
+    env: JNIEnv,
+    _: JClass,
+    peer: JString,
+    password: JString,
+    force_relay: jni::sys::jboolean,
+) -> jstring {
+    open_native(env, peer, password, force_relay, true)
+}
+
+fn open_native(
+    mut env: JNIEnv,
+    peer: JString,
+    password: JString,
+    force_relay: jni::sys::jboolean,
+    files: bool,
 ) -> jstring {
     let result = (|| {
         if !INITIALIZED.load(Ordering::Acquire) {
@@ -147,7 +169,10 @@ pub extern "system" fn Java_ffi_FFI_uuOpen(
         let mut registry = entries()
             .lock()
             .map_err(|_| anyhow!("native registry unavailable"))?;
-        if registry.values().any(|e| e.peer == peer) {
+        if registry
+            .values()
+            .any(|e| e.peer == peer && e.files == files)
+        {
             bail!("peer already has a native session");
         }
         let sid = ffi::SessionID::new_v4();
@@ -160,7 +185,7 @@ pub extern "system" fn Java_ffi_FFI_uuOpen(
         flutter::session_add(
             &sid,
             &peer,
-            false,
+            files,
             false,
             false,
             false,
@@ -177,6 +202,7 @@ pub extern "system" fn Java_ffi_FFI_uuOpen(
             overflow,
             access: Mutex::new(false),
             peer: peer.clone(),
+            files,
         });
         registry.insert(sid, entry);
         if flutter::session_start_native(&sid, event_sender).is_err() {
@@ -248,7 +274,88 @@ pub extern "system" fn Java_ffi_FFI_uuCall(
                 bail!("remote input is not permitted");
             }
         }
+        if !matches!(command, "close" | "login") && command.starts_with("file_") != e.files {
+            bail!("wrong session type");
+        }
+        if command.starts_with("file_")
+            && command != "file_cancel"
+            && !*session
+                .server_file_transfer_enabled
+                .read()
+                .map_err(|_| anyhow!("permission state unavailable"))?
+        {
+            bail!("file transfer denied");
+        }
+        let job = || -> ResultType<i32> {
+            let n = request["id"].as_i64().unwrap_or_default();
+            if n <= 0 || n > i32::MAX as i64 {
+                bail!("invalid file job");
+            }
+            Ok(n as i32)
+        };
         match command {
+            "file_list" => {
+                ffi::session_read_remote_dir(sid, required_string(&request, "path")?, false)
+            }
+            "file_cancel" => ffi::session_cancel_job(sid, job()?),
+            "file_send" => {
+                let local = required_string(&request, "local")?;
+                let root = std::path::PathBuf::from(
+                    config::APP_HOME_DIR
+                        .read()
+                        .map_err(|_| anyhow!("home unavailable"))?
+                        .clone(),
+                )
+                .join("transfer");
+                let path = std::path::Path::new(&local);
+                let download = flag(&request, "download");
+                if path.parent() != Some(root.as_path())
+                    || path.file_name().is_none()
+                    || path.is_symlink()
+                    || (download && path.exists())
+                    || (!download && !path.is_file())
+                {
+                    bail!("invalid private staging path");
+                }
+                let remote = required_string(&request, "remote")?;
+                if remote.is_empty() || remote.contains('\0') {
+                    bail!("invalid file path");
+                }
+                let (from, to) = if download {
+                    (remote, local)
+                } else {
+                    (local, remote)
+                };
+                ffi::session_send_files(sid, job()?, from, to, 0, false, download, false);
+            }
+            "audio_state" => {
+                return Ok(
+                    json!({"ok":true,"muted":session.get_toggle_option("disable-audio".into())}),
+                )
+            }
+            "audio_mute" => {
+                if session.get_toggle_option("disable-audio".into()) != flag(&request, "muted") {
+                    ffi::session_toggle_option(sid, "disable-audio".into());
+                }
+            }
+            "voice_start" => ffi::session_request_voice_call(sid),
+            "voice_stop" => ffi::session_close_voice_call(sid),
+            "clipboard_text" => {
+                use crate::client::{Data, Interface};
+                use base::message_proto::{Clipboard, Message};
+                if !session.is_text_clipboard_required() {
+                    bail!("clipboard denied");
+                }
+                let value = required_string(&request, "text")?;
+                if value.is_empty() || value.len() > 65536 {
+                    bail!("invalid clipboard length");
+                }
+                let mut clip = Clipboard::new();
+                clip.content = value.into_bytes().into();
+                let mut msg = Message::new();
+                msg.set_clipboard(clip);
+                session.send(Data::Message(msg));
+            }
             "login" => ffi::session_login(
                 sid,
                 String::new(),
@@ -377,7 +484,9 @@ pub extern "system" fn Java_ffi_FFI_uuPeers(
         if !INITIALIZED.load(Ordering::Acquire) {
             bail!("initialize the native engine first");
         }
-        let _guard = LOCK.lock().map_err(|_| anyhow!("peer worker unavailable"))?;
+        let _guard = LOCK
+            .lock()
+            .map_err(|_| anyhow!("peer worker unavailable"))?;
         let req: Value = serde_json::from_str(&text(&mut env, &request)?)?;
         match req["action"].as_str() {
             Some("discover") | Some("cache") | Some("clear") => {
@@ -389,20 +498,33 @@ pub extern "system" fn Java_ffi_FFI_uuPeers(
                     failed = crate::lan::discover().is_err();
                 }
                 let peers = crate::ui_interface::get_lan_peers();
-                let live: Vec<String> = config::LanPeers::load().peers.into_iter()
-                    .filter(|p| !failed && p.online).map(|p| p.id).collect();
+                let live: Vec<String> = config::LanPeers::load()
+                    .peers
+                    .into_iter()
+                    .filter(|p| !failed && p.online)
+                    .map(|p| p.id)
+                    .collect();
                 Ok(json!({"peers":peers,"live":live,"failed":failed}))
             }
             Some("online") => {
                 let ids: Vec<String> = serde_json::from_value(req["ids"].clone())?;
-                if ids.len() > 256 || ids.iter().any(|id| !crate::common::is_valid_untrusted_peer_id(id)) {
+                if ids.len() > 256
+                    || ids
+                        .iter()
+                        .any(|id| !crate::common::is_valid_untrusted_peer_id(id))
+                {
                     bail!("invalid peer list");
                 }
                 let mut states = Value::Null;
-                let rt = hbb_common::tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                rt.block_on(crate::client::peer_online::query_online_states(ids, |on, off| {
-                    states = json!({"online":on, "offline":off});
-                }));
+                let rt = hbb_common::tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(crate::client::peer_online::query_online_states(
+                    ids,
+                    |on, off| {
+                        states = json!({"online":on, "offline":off});
+                    },
+                ));
                 Ok(states)
             }
             _ => bail!("unsupported peer action"),
