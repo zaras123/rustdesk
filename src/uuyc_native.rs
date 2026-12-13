@@ -272,6 +272,38 @@ pub extern "system" fn Java_ffi_FFI_uuCall(
                 flag(&request, "shift"),
                 flag(&request, "commandKey"),
             ),
+            "video_settings" => {
+                return Ok(json!({
+                    "ok": true,
+                    "preset": ffi::session_get_image_quality(sid),
+                    "quality": ffi::session_get_custom_image_quality(sid).and_then(|q| q.first().copied()),
+                    "fps": ffi::session_get_option(sid, "custom-fps".into()),
+                }));
+            }
+            "video" => {
+                let preset = required_string(&request, "preset")?;
+                match preset.as_str() {
+                    "low" | "balanced" | "best" => ffi::session_set_image_quality(sid, preset),
+                    "custom" => {
+                        let quality = request["quality"].as_i64().unwrap_or(0);
+                        let fps = request["fps"].as_i64().unwrap_or(0);
+                        if !(10..=100).contains(&quality) || !(5..=60).contains(&fps) {
+                            bail!("invalid video settings");
+                        }
+                        ffi::session_set_custom_image_quality(sid, quality as i32);
+                        ffi::session_set_custom_fps(sid, fps as i32);
+                    }
+                    _ => bail!("invalid video preset"),
+                }
+            }
+            "switch_display" => {
+                let display = request["display"].as_i64().unwrap_or(-1);
+                if !(0..64).contains(&display) {
+                    bail!("invalid display index");
+                }
+                ffi::session_switch_display(false, sid, vec![display as i32]);
+                ffi::session_refresh(sid, display as usize);
+            }
             "refresh" => {
                 ffi::session_refresh(sid, request["display"].as_u64().unwrap_or(0) as usize)
             }
