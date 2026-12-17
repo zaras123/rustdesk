@@ -298,7 +298,8 @@ pub extern "system" fn Java_ffi_FFI_uuCall(
                 ffi::session_read_remote_dir(sid, required_string(&request, "path")?, false)
             }
             "file_cancel" => ffi::session_cancel_job(sid, job()?),
-            "file_send" => {
+            "file_send" | "file_resume" => {
+                let resume = command == "file_resume";
                 let local = required_string(&request, "local")?;
                 let root = std::path::PathBuf::from(
                     config::APP_HOME_DIR
@@ -312,7 +313,7 @@ pub extern "system" fn Java_ffi_FFI_uuCall(
                 if path.parent() != Some(root.as_path())
                     || path.file_name().is_none()
                     || path.is_symlink()
-                    || (download && path.exists())
+                    || (download && path.exists() && (!resume || !path.is_file()))
                     || (!download && !path.is_file())
                 {
                     bail!("invalid private staging path");
@@ -326,7 +327,13 @@ pub extern "system" fn Java_ffi_FFI_uuCall(
                 } else {
                     (local, remote)
                 };
-                ffi::session_send_files(sid, job()?, from, to, 0, false, download, false);
+                let act = job()?;
+                if resume {
+                    ffi::session_add_job(sid, act, from, to, 0, false, download);
+                    ffi::session_resume_job(sid, act, download);
+                } else {
+                    ffi::session_send_files(sid, act, from, to, 0, false, download, false);
+                }
             }
             "audio_state" => {
                 return Ok(
